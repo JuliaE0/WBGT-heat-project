@@ -106,33 +106,35 @@ def subset_source(ds, varname, bounds_wgs84, buffer_deg):
 
 
 def nearest_interp_to_target(sub, varname, tgt_lons, tgt_lats):
-    """
-    Nearest-neighbor interpolation to the target lon/lat grid using xarray.
-    This matches the Spangler paper's stated interpolation method for ERA5 FDIR and SSRD.
-    """
+
     da = sub[varname]
 
-    # Ensure source coords are monotonic for xarray.interp
-    if da["latitude"].values[0] > da["latitude"].values[-1]:
-        da = da.sortby("latitude")
-    if da["longitude"].values[0] > da["longitude"].values[-1]:
-        da = da.sortby("longitude")
+    # Ensure source coordinates are ascending
+    da = da.sortby("latitude")
+    da = da.sortby("longitude")
 
-    # Keep target latitude ordering consistent with xarray.interp, then flip back if needed
-    tgt_lats_interp = np.array(tgt_lats)
-    flip_lat_back = False
-    if tgt_lats_interp[0] > tgt_lats_interp[-1]:
-        tgt_lats_interp = tgt_lats_interp[::-1]
-        flip_lat_back = True
+    # Sort target coordinates for interpolation
+    tgt_lons_sorted = np.sort(tgt_lons)
+    tgt_lats_sorted = np.sort(tgt_lats)
 
+    # Nearest-neighbor interpolation
     out = da.interp(
-        longitude=xr.DataArray(tgt_lons, dims="longitude"),
-        latitude=xr.DataArray(tgt_lats_interp, dims="latitude"),
-        method="nearest",
-        kwargs={"fill_value": "extrapolate"}
+        longitude=xr.DataArray(
+            tgt_lons_sorted,
+            dims="longitude"
+        ),
+        latitude=xr.DataArray(
+            tgt_lats_sorted,
+            dims="latitude"
+        ),
+        method="nearest"
     )
 
-    if flip_lat_back:
+    # Restore original target coordinate ordering
+    if tgt_lons[0] > tgt_lons[-1]:
+        out = out.sel(longitude=out.longitude[::-1])
+
+    if tgt_lats[0] > tgt_lats[-1]:
         out = out.sel(latitude=out.latitude[::-1])
 
     return out

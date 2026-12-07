@@ -1,0 +1,797 @@
+---
+title: "Calculate WBGT from USCRN Heat Indices Data"
+output: html_document
+date: "2026-12-03"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+
+# 1. Set directories and load packages
+
+```{r}
+# Main project directory
+base_dir <- file.path(
+  "C:/Users/new account/Desktop",
+  "WBGT-heat-project",
+  "WBGT 2000-2025"
+)
+
+# USCRN input folder
+uscrn_dir <- file.path(base_dir, "USCRN")
+
+# Annual urban NetCDF files, e.g. urban_2000.nc, urban_2001.nc, ...
+urban_dir <- file.path(base_dir, "urban_yearly")
+
+# Output folder
+output_dir <- file.path(base_dir, "USCRN_WBGT")
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# Required packages
+packages <- c(
+  "readr",
+  "dplyr",
+  "purrr",
+  "stringr",
+  "lubridate",
+  "terra",
+  "heatmetrics",
+  "ggplot2"
+)
+
+missing_packages <- packages[
+  !vapply(packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0) {
+  stop(
+    "Install these packages before continuing: ",
+    paste(missing_packages, collapse = ", ")
+  )
+}
+
+library(readr)
+library(dplyr)
+library(purrr)
+library(stringr)
+library(lubridate)
+library(terra)
+library(heatmetrics)
+library(ggplot2)
+
+# Check that the expected folders exist
+stopifnot(dir.exists(uscrn_dir))
+stopifnot(dir.exists(urban_dir))
+```
+
+# 2. Find USCRN station files
+
+This finds all CSV files in the USCRN directory, including files in any
+subdirectories. It avoids hard-coding individual station filenames.
+
+```{r}
+station_files <- list.files(
+  path = uscrn_dir,
+  pattern = "\\.csv$",
+  recursive = TRUE,
+  full.names = TRUE,
+  ignore.case = TRUE
+)
+
+if (length(station_files) == 0) {
+  stop("No CSV files found in: ", uscrn_dir)
+}
+
+basename(station_files)
+```
+
+# 3. Helper functions
+
+## 3.1 Normalize and parse DATE_TIME
+
+The NOAA `DATE_TIME` field may appear in scientific notation when viewed in
+spreadsheet software. Read it as character and normalize it before parsing.
+
+This parser supports both `YYYYMMDDHH` and `YYYYMMDDHHMM` timestamps. The
+result is explicitly assigned UTC.
+
+```{r}
+normalize_uscrn_timestamp <- function(x) {
+
+  x <- trimws(as.character(x))
+
+  # Convert scientific-notation values to integer-like character strings.
+  sci <- !is.na(x) & grepl("[eE]", x)
+
+  if (any(sci)) {
+    x[sci] <- sprintf("%.0f", as.numeric(x[sci]))
+  }
+
+  # Remove a trailing decimal part if a spreadsheet exported one.
+  x <- sub("\\.0+$", "", x)
+
+  x
+}
+
+
+parse_uscrn_datetime <- function(x) {
+
+  x <- normalize_uscrn_timestamp(x)
+
+  datetime <- rep(as.POSIXct(NA, tz = "UTC"), length(x))
+
+  is_10 <- !is.na(x) & grepl("^\\d{10}$", x)
+  is_12 <- !is.na(x) & grepl("^\\d{12}$", x)
+
+  datetime[is_10] <- as.POSIXct(
+    strptime(x[is_10], format = "%Y%m%d%H", tz = "UTC")
+  )
+
+  datetime[is_12] <- as.POSIXct(
+    strptime(x[is_12], format = "%Y%m%d%H%M", tz = "UTC")
+  )
+
+  datetime
+}
+```
+
+## 3.2 Read and prepare one USCRN station
+
+The USCRN timestamp marks the end of the hourly averaging interval. For example,
+a timestamp of 08:00 UTC represents the interval 07:00–08:00 UTC.
+
+For that reason, this function calculates a midpoint timestamp 30 minutes
+before the reported timestamp. `hour` is the beginning of the interval for
+`calc_cza_int()`, which integrates solar geometry over the hour. `dday` uses
+the midpoint time, consistent with the midpoint convention used in the
+AmeriFlux workflow.
+
+```{r}
+read_uscrn_station <- function(file) {
+
+  message("Reading: ", basename(file))
+
+  dat <- readr::read_csv(
+    file,
+    col_types = readr::cols(
+      DATE_TIME = readr::col_character(),
+      .default = readr::col_guess()
+    ),
+    na = c("", "NA", "-9999", "-9999.0"),
+    show_col_types = FALSE,
+    progress = FALSE
+  )
+
+  required_columns <- c(
+    "DATE_TIME",
+    "LATITUDE",
+    "LONGITUDE",
+    "RELATIVE_HUMIDITY",
+    "SURFACE_PRESSURE",
+    "SOLAR_RADIATION",
+    "ESTIMATED_10_METER_WIND_SPEED",
+    "DRY_BULB_TEMPERATURE_C"
+  )
+
+  missing_columns <- setdiff(required_columns, names(dat))
+
+  if (length(missing_columns) > 0) {
+    stop(
+      "Missing columns in ", basename(file), ": ",
+      paste(missing_columns, collapse = ", ")
+    )
+  }
+
+  # Parse the NOAA timestamp as UTC.
+  datetime_end_utc <- parse_uscrn_datetime(dat$DATE_TIME)
+
+  # USCRN hourly observations represent the hour ending at DATE_TIME.
+  # Keep the interval start and midpoint explicitly. The midpoint is used
+  # for WBGT's decimal-day input; the interval start is used for CZA integration.
+  datetime_start_utc <- datetime_end_utc - 60 * 60
+  datetime_utc <- datetime_end_utc - 30 * 60
+
+  inputs <- tibble(
+    DATE_TIME = normalize_uscrn_timestamp(dat$DATE_TIME),
+    datetime_end_utc = datetime_end_utc,
+    datetime_start_utc = datetime_start_utc,
+    datetime_utc = datetime_utc,
+
+    lat = as.numeric(dat$LATITUDE),
+    lon = as.numeric(dat$LONGITUDE),
+
+    # Incoming solar radiation (W/m2)
+    solar = as.numeric(dat$SOLAR_RADIATION),
+
+    # Meteorological inputs
+    Tair = as.numeric(dat$DRY_BULB_TEMPERATURE_C),
+    relhum = as.numeric(dat$RELATIVE_HUMIDITY),
+    speed = as.numeric(dat$ESTIMATED_10_METER_WIND_SPEED),
+
+    # Surface pressure (check source units; heatmetrics expects hPa)
+    pres = as.numeric(dat$SURFACE_PRESSURE),
+
+    # Retain the NOAA-provided WBGT for later comparison.
+    WBGT_USCRN = if ("WET_BULB_GLOBE_TEMPERATURE_C" %in% names(dat)) {
+      as.numeric(dat$WET_BULB_GLOBE_TEMPERATURE_C)
+    } else {
+      NA_real_
+    }
+  ) %>%
+    mutate(
+      # Calendar fields for the WBGT decimal-day input use the midpoint.
+      year = lubridate::year(datetime_utc),
+      month = lubridate::month(datetime_utc),
+      day = lubridate::day(datetime_utc),
+
+      # CZA integrates over the actual hourly interval. These fields must
+      # come from the interval start, including when an interval crosses midnight.
+      cza_year = lubridate::year(datetime_start_utc),
+      cza_month = lubridate::month(datetime_start_utc),
+      cza_day = lubridate::day(datetime_start_utc),
+      hour = lubridate::hour(datetime_start_utc),
+      minute = 0,
+
+      # Decimal day of month at the midpoint of the hourly interval.
+      dday = day +
+        (lubridate::hour(datetime_utc) +
+           lubridate::minute(datetime_utc) / 60) / 24
+    )
+
+  # Drop rows missing any required meteorological input or timestamp.
+  # Also reject non-finite values and physically invalid RH.
+  inputs <- inputs %>%
+    filter(
+      !is.na(datetime_end_utc),
+      !is.na(datetime_utc),
+      if_all(
+        all_of(c(
+          "lat", "lon", "solar", "Tair",
+          "relhum", "speed", "pres"
+        )),
+        ~ is.finite(.x)
+      ),
+      relhum >= 0,
+      relhum <= 100,
+      speed >= 0,
+      solar >= 0,
+      pres > 0
+    )
+
+  if (nrow(inputs) == 0) {
+    stop(
+      "No complete observations available after filtering: ",
+      basename(file)
+    )
+  }
+
+  inputs
+}
+```
+
+# 4. Calculate CZA and FDIR
+
+This uses the same functions and argument order as the AmeriFlux workflow.
+
+`calc_cza_int()` and `calc_fdir()` must be available in the R session after
+loading the version of `heatmetrics` and the supporting solar-geometry code
+used in the AmeriFlux analysis. If they were defined in a separate project
+script (for example, `v_calc_cza.R`), source that script here before processing.
+
+```{r}
+# If these functions are not exported/available from heatmetrics, source the
+# same helper script used by the AmeriFlux workflow. Example:
+#
+# source(file.path(base_dir, "path_to_helpers", "v_calc_cza.R"))
+
+if (!exists("calc_cza_int", mode = "function")) {
+  stop(
+    "calc_cza_int() is not available. Load/source the solar-geometry ",
+    "helper code used in the AmeriFlux workflow."
+  )
+}
+
+if (!exists("calc_fdir", mode = "function")) {
+  stop(
+    "calc_fdir() is not available. Load/source the solar-geometry ",
+    "helper code used in the AmeriFlux workflow."
+  )
+}
+
+
+calculate_solar_inputs <- function(inputs) {
+
+  if (nrow(inputs) == 0) {
+    stop("Cannot calculate solar inputs for zero observations.")
+  }
+
+  inputs$cza <- mapply(
+    calc_cza_int,
+    inputs$lat,
+    inputs$lon,
+    inputs$cza_year,
+    inputs$cza_month,
+    inputs$cza_day,
+    inputs$hour
+  )
+
+  inputs$fdir <- mapply(
+    calc_fdir,
+    inputs$cza_year,
+    inputs$cza_month,
+    inputs$cza_day,
+    inputs$lat,
+    inputs$lon,
+    inputs$solar,
+    inputs$cza
+  )
+
+  inputs$zspeed <- 10
+  inputs$dT <- -0.052
+
+  inputs
+}
+```
+
+# 5. Extract annual urban/rural classification
+
+This follows the AmeriFlux approach: read `urban_YEAR.nc`, extract the value at
+the station's longitude and latitude, and assign that value to all observations
+from that year.
+
+The code below assumes each annual file contains one layer and that the urban
+classification is coded as `1` for urban and `0` for non-urban. Missing raster
+values are treated as non-urban (`0`), matching the earlier AmeriFlux workflow.
+If your urban rasters use a different coding scheme, change this rule.
+
+```{r}
+extract_urban <- function(year, lat, lon) {
+
+  urban_file <- file.path(
+    urban_dir,
+    paste0("urban_", year, ".nc")
+  )
+
+  if (!file.exists(urban_file)) {
+    stop("Missing urban file for year: ", year)
+  }
+
+  r <- terra::rast(urban_file)
+
+  if (terra::nlyr(r) != 1) {
+    stop(
+      "Expected one layer in ", urban_file,
+      ". Inspect the NetCDF variable and dimensions."
+    )
+  }
+
+  point <- terra::vect(
+    data.frame(x = lon, y = lat),
+    geom = c("x", "y"),
+    crs = "EPSG:4326"
+  )
+
+  value <- terra::extract(
+    r,
+    point,
+    method = "simple"
+  )[1, 2]
+
+  if (is.na(value)) {
+    return(0)
+  }
+
+  # Preserve the binary urban classification used in the AmeriFlux workflow.
+  ifelse(value == 1, 1, 0)
+}
+
+
+add_urban <- function(inputs) {
+
+  if (nrow(inputs) == 0) {
+    stop("Cannot extract urban values for zero observations.")
+  }
+
+  # A station has fixed coordinates, so extract once per year.
+  years <- sort(unique(inputs$year))
+
+  urban_values <- purrr::map_dbl(
+    years,
+    ~ extract_urban(
+      year = .x,
+      lat = inputs$lat[1],
+      lon = inputs$lon[1]
+    )
+  )
+
+  inputs$urban <- urban_values[
+    match(inputs$year, years)
+  ]
+
+  inputs
+}
+```
+
+# 6. Calculate WBGT
+
+This uses `heatmetrics::wbgt()` with the same input order and parameters as the
+AmeriFlux pipeline.
+
+```{r}
+calculate_station_wbgt <- function(inputs) {
+
+  required_vars <- c(
+    "year", "month", "dday",
+    "lat", "lon",
+    "solar", "cza", "fdir",
+    "pres", "Tair", "relhum", "speed",
+    "urban"
+  )
+
+  missing_vars <- setdiff(required_vars, names(inputs))
+
+  if (length(missing_vars) > 0) {
+    stop(
+      "Missing required variables: ",
+      paste(missing_vars, collapse = ", ")
+    )
+  }
+
+  inputs <- inputs %>%
+    filter(
+      if_all(
+        all_of(required_vars),
+        ~ !is.na(.x) & is.finite(.x)
+      )
+    )
+
+  if (nrow(inputs) == 0) {
+    stop("No complete observations available for WBGT calculation.")
+  }
+
+  inputs$WBGT <- mapply(
+    heatmetrics::wbgt,
+    inputs$year,
+    inputs$month,
+    inputs$dday,
+    inputs$lat,
+    inputs$lon,
+    inputs$solar,
+    inputs$cza,
+    inputs$fdir,
+    inputs$pres,
+    inputs$Tair,
+    inputs$relhum,
+    inputs$speed,
+    inputs$urban,
+    MoreArgs = list(
+      zspeed = 10,
+      dT = -0.052
+    )
+  )
+
+  inputs$WBGT[inputs$WBGT == -9999] <- NA_real_
+
+  inputs
+}
+```
+
+# 7. Process all USCRN stations
+
+The station ID is taken from the input filename. Existing output files are
+skipped so the script can be rerun without recalculating completed stations.
+
+```{r}
+processing_log <- list()
+
+for (file in station_files) {
+
+  site_id <- tools::file_path_sans_ext(basename(file))
+
+  message("\n----------------------------------------")
+  message("Processing station: ", site_id)
+  message("----------------------------------------")
+
+  output_file <- file.path(
+    output_dir,
+    paste0(site_id, "_WBGT.csv")
+  )
+
+  if (file.exists(output_file)) {
+
+    message("Skipping existing output: ", output_file)
+
+    processing_log[[site_id]] <- tibble(
+      site_id = site_id,
+      status = "skipped",
+      n_observations = NA_integer_,
+      n_WBGT = NA_integer_,
+      error = NA_character_
+    )
+
+    next
+  }
+
+  tryCatch({
+
+    # 1. Read and prepare station observations.
+    inputs <- read_uscrn_station(file)
+
+    n_after_input_filter <- nrow(inputs)
+
+    # 2. Calculate solar geometry and direct radiation.
+    inputs <- calculate_solar_inputs(inputs)
+
+    # 3. Extract annual urban/rural classification.
+    inputs <- add_urban(inputs)
+
+    # 4. Calculate WBGT.
+    results <- calculate_station_wbgt(inputs)
+
+    # 5. Save output.
+    readr::write_csv(results, output_file)
+
+    processing_log[[site_id]] <- tibble(
+      site_id = site_id,
+      status = "success",
+      n_observations = nrow(results),
+      n_WBGT = sum(is.finite(results$WBGT)),
+      error = NA_character_
+    )
+
+    message(
+      "Completed ", site_id,
+      ": ", nrow(results), " observations; ",
+      sum(is.finite(results$WBGT)), " valid WBGT values."
+    )
+
+  }, error = function(e) {
+
+    message(
+      "Error processing ", site_id, ": ",
+      conditionMessage(e)
+    )
+
+    processing_log[[site_id]] <<- tibble(
+      site_id = site_id,
+      status = "failed",
+      n_observations = NA_integer_,
+      n_WBGT = NA_integer_,
+      error = conditionMessage(e)
+    )
+  })
+}
+
+processing_log <- bind_rows(processing_log)
+
+readr::write_csv(
+  processing_log,
+  file.path(output_dir, "processing_log.csv")
+)
+
+processing_log
+```
+
+# 8. Summarize WBGT across stations
+
+```{r}
+wbgt_files <- list.files(
+  output_dir,
+  pattern = "_WBGT\\.csv$",
+  full.names = TRUE
+)
+
+wbgt_summary <- purrr::map_dfr(
+  wbgt_files,
+  function(file) {
+
+    dat <- readr::read_csv(
+      file,
+      show_col_types = FALSE
+    )
+
+    valid_wbgt <- dat$WBGT[is.finite(dat$WBGT)]
+
+    tibble(
+      site_id = str_remove(
+        basename(file),
+        "_WBGT\\.csv$"
+      ),
+      first_date = if (nrow(dat) > 0) {
+        as.Date(min(dat$datetime_utc, na.rm = TRUE))
+      } else {
+        as.Date(NA)
+      },
+      last_date = if (nrow(dat) > 0) {
+        as.Date(max(dat$datetime_utc, na.rm = TRUE))
+      } else {
+        as.Date(NA)
+      },
+      n_observations = nrow(dat),
+      n_valid = length(valid_wbgt),
+      mean_WBGT = if (length(valid_wbgt) > 0) {
+        mean(valid_wbgt)
+      } else {
+        NA_real_
+      },
+      sd_WBGT = if (length(valid_wbgt) > 1) {
+        sd(valid_wbgt)
+      } else {
+        NA_real_
+      },
+      min_WBGT = if (length(valid_wbgt) > 0) {
+        min(valid_wbgt)
+      } else {
+        NA_real_
+      },
+      max_WBGT = if (length(valid_wbgt) > 0) {
+        max(valid_wbgt)
+      } else {
+        NA_real_
+      }
+    )
+  }
+)
+
+print(wbgt_summary)
+
+readr::write_csv(
+  wbgt_summary,
+  file.path(output_dir, "WBGT_station_summary.csv")
+)
+```
+
+# 9. Compare calculated WBGT with NOAA-provided WBGT
+
+The USCRN Heat Indices product already contains
+`WET_BULB_GLOBE_TEMPERATURE_C`. The output retains this as `WBGT_USCRN` so it
+can be compared with the independently recalculated `WBGT`.
+
+The comparison uses only rows where both values are available.
+
+```{r}
+comparison_files <- list.files(
+  output_dir,
+  pattern = "_WBGT\\.csv$",
+  full.names = TRUE
+)
+
+wbgt_comparison <- purrr::map_dfr(
+  comparison_files,
+  function(file) {
+
+    dat <- readr::read_csv(
+      file,
+      show_col_types = FALSE
+    )
+
+    paired <- dat %>%
+      filter(
+        is.finite(WBGT),
+        is.finite(WBGT_USCRN)
+      ) %>%
+      mutate(
+        difference = WBGT - WBGT_USCRN
+      )
+
+    if (nrow(paired) == 0) {
+      return(tibble(
+        site_id = str_remove(
+          basename(file),
+          "_WBGT\\.csv$"
+        ),
+        n_paired = 0L,
+        correlation = NA_real_,
+        mean_bias = NA_real_,
+        MAE = NA_real_,
+        RMSE = NA_real_
+      ))
+    }
+
+    tibble(
+      site_id = str_remove(
+        basename(file),
+        "_WBGT\\.csv$"
+      ),
+      n_paired = nrow(paired),
+      correlation = if (nrow(paired) > 1) {
+        cor(paired$WBGT, paired$WBGT_USCRN)
+      } else {
+        NA_real_
+      },
+      mean_bias = mean(paired$difference),
+      MAE = mean(abs(paired$difference)),
+      RMSE = sqrt(mean(paired$difference^2))
+    )
+  }
+)
+
+print(wbgt_comparison)
+
+readr::write_csv(
+  wbgt_comparison,
+  file.path(output_dir, "WBGT_USCRN_comparison_summary.csv")
+)
+```
+
+# 10. Plot a station time series
+
+```{r}
+# Select one station by its input filename stem.
+site_id <- "CRNHE0101-CA_Fallbrook_5_NE"
+
+plot_file <- file.path(
+  output_dir,
+  paste0(site_id, "_WBGT.csv")
+)
+
+if (file.exists(plot_file)) {
+
+  plot_dat <- readr::read_csv(
+    plot_file,
+    show_col_types = FALSE
+  ) %>%
+    filter(
+      datetime_utc >= as.POSIXct("2019-01-01", tz = "UTC"),
+      datetime_utc < as.POSIXct("2019-12-31", tz = "UTC")
+    )
+
+  ggplot(plot_dat, aes(x = datetime_utc)) +
+
+    geom_line(
+      aes(y = WBGT, color = "Calculated WBGT"),
+      linewidth = 0.7,
+      alpha = 0.8
+    ) +
+
+    geom_line(
+      aes(y = WBGT_USCRN, color = "USCRN WBGT"),
+      linewidth = 0.7,
+      linetype = "dashed",
+      alpha = 0.8
+    ) +
+
+    geom_point(
+      aes(y = WBGT_USCRN, color = "USCRN WBGT"),
+      size = 0.8,
+      alpha = 0.6
+    ) +
+
+    scale_color_manual(
+      values = c(
+        "Calculated WBGT" = "blue",
+        "USCRN WBGT" = "red"
+      )
+    ) +
+
+    labs(
+      title = paste("USCRN WBGT:", site_id, "(2019)"),
+      x = "Date and time (UTC)",
+      y = "WBGT (°C)",
+      color = NULL
+    ) +
+
+    theme_minimal() +
+
+    theme(
+      legend.position = "bottom",
+      plot.title = element_text(face = "bold")
+    )
+
+} else {
+  message("No output file found for: ", site_id)
+}
+```
+
+

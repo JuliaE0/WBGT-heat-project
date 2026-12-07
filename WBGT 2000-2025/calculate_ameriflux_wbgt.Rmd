@@ -1,0 +1,867 @@
+---
+title: "calculate_ameriflux_wbgt"
+output: html_document
+date: "2026-11-29"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+
+library(dplyr)
+library(readr)
+library(readxl)
+library(lubridate)
+library(stringr)
+library(purrr)
+library(terra)
+library(tidyr)
+library(heatmetrics)
+
+# Project directory
+base_dir <- getwd()
+
+# Input directories
+station_dir <- file.path(base_dir, "Ameriflux_stations")
+metadata_dir <- file.path(base_dir, "Ameriflux_metadata")
+urban_dir <- file.path(base_dir, "urban_yearly")
+
+# Output directory
+output_dir <- file.path(base_dir, "Ameriflux_WBGT")
+
+dir.create(output_dir, showWarnings = FALSE)
+```
+
+## identify station files
+
+```{r}
+
+station_files <- list.files(
+  station_dir,
+  pattern = "^AMF_.*_BASE_HH_.*\\.csv$",
+  full.names = TRUE
+)
+
+station_ids <- str_extract(
+  basename(station_files),
+  "(?<=AMF_).*?(?=_BASE)"
+)
+
+station_table <- tibble(
+  site_id = station_ids,
+  station_file = station_files
+)
+
+print(station_table)
+```
+
+
+## get station metadata
+
+```{r}
+
+read_bif_value <- function(file, variable) {
+
+  sheets <- readxl::excel_sheets(file)
+
+  for (sheet in sheets) {
+
+    dat <- readxl::read_excel(
+      file,
+      sheet = sheet,
+      col_names = FALSE
+    )
+
+    mat <- as.matrix(dat)
+
+    # Find cells matching the requested variable
+    matches <- which(
+      !is.na(mat) &
+        toupper(trimws(as.character(mat))) == toupper(variable),
+      arr.ind = TRUE
+    )
+
+    # Skip sheets without a match
+    if (length(matches) == 0) {
+      next
+    }
+
+    row <- matches[1, "row"]
+    col <- matches[1, "col"]
+
+    # Return the cell immediately to the right
+    if (col < ncol(mat)) {
+      return(mat[row, col + 1])
+    }
+  }
+
+  NA
+}
+
+get_station_metadata <- function(site_id) {
+
+  metadata_file <- list.files(
+    metadata_dir,
+    pattern = paste0(
+      "^AMF_",
+      site_id,
+      "_BIF_.*\\.xlsx$"
+    ),
+    full.names = TRUE
+  )
+
+  if (length(metadata_file) != 1) {
+    stop("Missing or multiple metadata files: ", site_id)
+  }
+
+  metadata_file <- metadata_file[1]
+
+  metadata <- tibble(
+    site_id = site_id,
+    lat = as.numeric(read_bif_value(
+      metadata_file, "LOCATION_LAT"
+    )),
+    lon = as.numeric(read_bif_value(
+      metadata_file, "LOCATION_LONG"
+    )),
+    elev_m = as.numeric(read_bif_value(
+      metadata_file, "LOCATION_ELEV"
+    )),
+    utc_offset = as.numeric(read_bif_value(
+      metadata_file, "UTC_OFFSET"
+    ))
+  )
+
+  # US-EDN: elevation estimated from BIF location comment
+  if (site_id == "US-EDN" && is.na(metadata$elev_m)) {
+    metadata$elev_m <- 1.067
+  }
+
+  metadata
+}
+```
+
+## read and preprocess meteorological variables
+
+```{r}
+
+# Convert UTC offset to a fixed-offset timezone
+fixed_timezone <- function(offset) {
+
+  if (offset %% 1 != 0) {
+    stop("Fractional UTC offsets need explicit handling.")
+  }
+
+  if (offset < 0) {
+    paste0("Etc/GMT+", abs(offset))
+  } else {
+    paste0("Etc/GMT-", offset)
+  }
+}
+
+select_amf_variable <- function(amf, variable) {
+
+  # Match the base variable, optionally followed by a suffix
+  candidates <- grep(
+    paste0("^", variable, "($|_\\d)"),
+    names(amf),
+    value = TRUE
+  )
+
+  # Exclude maximum wind speed and gap-filled variables
+  candidates <- candidates[
+    !grepl("_MAX", candidates) &
+    !grepl("_PI_F", candidates)
+  ]
+
+  if (length(candidates) == 0) {
+    stop("No suitable ", variable, " column found.")
+  }
+
+  if (length(candidates) > 1) {
+    message(
+      "Multiple ", variable, " columns found: ",
+      paste(candidates, collapse = ", "),
+      ". Selecting ", candidates[1]
+    )
+  }
+
+  candidates[1]
+}
+
+
+read_station_data <- function(file, metadata) {
+
+  amf <- read_csv(
+    file,
+    comment = "#",
+    col_types = cols(
+      TIMESTAMP_START = col_character(),
+      TIMESTAMP_END = col_character(),
+      .default = col_guess()
+    ),
+    show_col_types = FALSE
+  )
+
+  solar_col <- select_amf_variable(amf, "SW_IN")
+  ta_col    <- select_amf_variable(amf, "TA")
+  rh_col    <- select_amf_variable(amf, "RH")
+  ws_col    <- select_amf_variable(amf, "WS")
+  pa_col <- select_amf_variable(amf, "PA")
+
+
+  # Convert timestamps to strings without scientific notation
+  normalize_timestamp <- function(x) {
+
+    x <- as.character(x)
+
+    sci <- grepl("[eE]", x)
+
+    x[sci] <- sprintf(
+      "%.0f",
+      as.numeric(x[sci])
+    )
+
+    x
+  }
+
+  amf <- amf %>%
+    mutate(
+      TIMESTAMP_START = normalize_timestamp(
+        TIMESTAMP_START
+      ),
+      TIMESTAMP_END = normalize_timestamp(
+        TIMESTAMP_END
+      )
+    )
+
+  # Parse local standard time
+  tz_site <- fixed_timezone(metadata$utc_offset)
+
+  start_local <- ymd_hm(
+    amf$TIMESTAMP_START,
+    tz = tz_site
+  )
+
+  end_local <- ymd_hm(
+    amf$TIMESTAMP_END,
+    tz = tz_site
+  )
+
+  # Midpoint of averaging interval
+  midpoint_local <- start_local +
+    (end_local - start_local) / 2
+
+  # Convert midpoint to UTC
+  datetime_utc <- with_tz(
+    midpoint_local,
+    "UTC"
+  )
+
+  # Create WBGT input dataframe
+  inputs <- amf %>%
+    transmute(
+      datetime_utc = datetime_utc,
+      solar  = .data[[solar_col]],
+      Tair   = .data[[ta_col]],
+      relhum = .data[[rh_col]],
+      speed  = .data[[ws_col]],
+      pres   = na_if(as.numeric(.data[[pa_col]]), -9999) * 10
+    ) %>%
+    mutate(
+      lat = metadata$lat,
+      lon = metadata$lon,
+      elev_m = metadata$elev_m,
+
+      year = year(datetime_utc),
+      month = month(datetime_utc),
+      day = day(datetime_utc),
+      hour = hour(datetime_utc),
+      minute = minute(datetime_utc),
+
+      dday = day + hour / 24 + minute / 1440
+)
+
+  # Convert missing-value indicators
+  inputs <- inputs %>%
+    mutate(
+      across(
+        c(solar, Tair, relhum, speed),
+        ~ na_if(as.numeric(.x), -9999)
+      )
+    )
+
+  # Remove observations with missing required inputs
+  inputs <- inputs %>%
+    drop_na(
+      datetime_utc,
+      solar,
+      Tair,
+      relhum,
+      speed,
+      pres,
+      lat,
+      lon
+    )
+
+  inputs
+}
+```
+
+## calculate cza and fdir
+
+```{r}
+
+calculate_solar_inputs <- function(inputs) {
+
+  # Cosine of solar zenith angle
+  inputs$cza <- mapply(
+    calc_cza_int,
+    inputs$lat,
+    inputs$lon,
+    inputs$year,
+    inputs$month,
+    inputs$day,
+    inputs$hour
+  )
+
+  # Direct radiation
+  inputs$fdir <- mapply(
+    calc_fdir,
+    inputs$year,
+    inputs$month,
+    inputs$day,
+    inputs$lat,
+    inputs$lon,
+    inputs$solar,
+    inputs$cza
+  )
+
+
+  # Additional WBGT parameters
+  inputs$zspeed <- 10
+  inputs$dT <- -0.052
+
+  inputs
+}
+```
+
+
+## get urban variable
+
+```{r}
+
+extract_urban <- function(year, lat, lon) {
+
+  urban_file <- file.path(
+    urban_dir,
+    paste0("urban_", year, ".nc")
+  )
+
+  if (!file.exists(urban_file)) {
+    stop("Missing urban file for year: ", year)
+  }
+
+  r <- rast(urban_file)
+
+  if (nlyr(r) != 1) {
+    stop(
+      "Expected one urban layer in ",
+      urban_file,
+      "; inspect NetCDF variable and dimensions."
+    )
+  }
+
+  point <- vect(
+    data.frame(x = lon, y = lat),
+    geom = c("x", "y"),
+    crs = "EPSG:4326"
+  )
+  
+  value <- terra::extract(
+    r,
+    point,
+    method = "simple"
+  )[1, 2]
+  
+  ifelse(is.na(value) | value != 1, 0, 1)
+}
+
+
+add_urban <- function(inputs) {
+
+  years <- unique(inputs$year)
+
+  urban_values <- map_dbl(
+    years,
+    ~ extract_urban(
+      year = .x,
+      lat = inputs$lat[1],
+      lon = inputs$lon[1]
+    )
+  )
+
+  inputs$urban <- urban_values[
+    match(inputs$year, years)
+  ]
+
+  inputs
+}
+```
+
+## calculate WBGT
+
+```{r}
+calculate_station_wbgt <- function(inputs) {
+
+  # Required inputs
+  required_vars <- c(
+    "year", "month", "dday",
+    "lat", "lon",
+    "solar", "cza", "fdir",
+    "pres", "Tair", "relhum", "speed",
+    "urban"
+  )
+
+  # Check that all required variables are present
+  missing_vars <- setdiff(required_vars, names(inputs))
+
+  if (length(missing_vars) > 0) {
+    stop(
+      "Missing required variables: ",
+      paste(missing_vars, collapse = ", ")
+    )
+  }
+
+  # Remove observations with missing or non-finite inputs
+  inputs <- inputs %>%
+    dplyr::filter(
+      dplyr::if_all(
+        dplyr::all_of(required_vars),
+        ~ !is.na(.x) & is.finite(.x)
+      )
+    )
+
+  if (nrow(inputs) == 0) {
+    stop("No complete observations available for WBGT calculation.")
+  }
+
+  # Measurement parameters
+  zspeed <- 10       # Wind measurement height (m)
+  dT <- -0.052       # Vertical temperature difference
+
+  # Calculate WBGT for each observation
+  inputs$WBGT <- mapply(
+    heatmetrics::wbgt,
+    inputs$year,
+    inputs$month,
+    inputs$dday,
+    inputs$lat,
+    inputs$lon,
+    inputs$solar,
+    inputs$cza,
+    inputs$fdir,
+    inputs$pres,
+    inputs$Tair,
+    inputs$relhum,
+    inputs$speed,
+    MoreArgs = list(
+      zspeed = zspeed,
+      dT = dT
+    ),
+    inputs$urban
+  )
+
+  # Replace failed calculations with NA
+  inputs$WBGT[inputs$WBGT == -9999] <- NA_real_
+
+  return(inputs)
+}
+
+```
+
+
+## process all Ameriflux stations
+
+```{r}
+output_dir <- file.path(
+  base_dir,
+  "Ameriflux_WBGT"
+)
+
+dir.create(
+  output_dir,
+  showWarnings = FALSE,
+  recursive = TRUE
+)
+
+processing_log <- list()
+
+for (file in station_files) {
+
+  site_id <- stringr::str_extract(
+    basename(file),
+    "(?<=AMF_).*?(?=_BASE)"
+  )
+
+  # --------------------------------------------------------
+  # Check whether station has already been processed
+  # --------------------------------------------------------
+
+  output_file <- file.path(
+    output_dir,
+    paste0(site_id, "_WBGT.csv")
+  )
+
+  if (file.exists(output_file)) {
+    message("Skipping ", site_id, " — output already exists.")
+
+    processing_log[[site_id]] <- data.frame(
+      site_id = site_id,
+      status = "skipped",
+      n_observations = NA_integer_,
+      n_WBGT = NA_integer_,
+      error = NA_character_
+    )
+
+    next
+  }
+
+  message("Processing station: ", site_id)
+
+  tryCatch({
+
+    # --------------------------------------------------------
+    # 1. Read station metadata
+    # --------------------------------------------------------
+
+    metadata <- get_station_metadata(site_id)
+
+    # --------------------------------------------------------
+    # 2. Read and prepare AmeriFlux data
+    # --------------------------------------------------------
+
+    inputs <- read_station_data(
+      file,
+      metadata
+    )
+
+    # --------------------------------------------------------
+    # 3. Calculate CZA, FDIR, and pressure
+    # --------------------------------------------------------
+
+    inputs <- calculate_solar_inputs(inputs)
+
+    # --------------------------------------------------------
+    # 4. Add annual urban/rural classification
+    # --------------------------------------------------------
+
+    inputs <- add_urban(inputs)
+
+    # --------------------------------------------------------
+    # 5. Calculate WBGT
+    # --------------------------------------------------------
+
+    results <- calculate_station_wbgt(inputs)
+
+    # --------------------------------------------------------
+    # 6. Save station results
+    # --------------------------------------------------------
+
+    readr::write_csv(
+      results,
+      output_file
+    )
+
+    # Record successful processing
+    processing_log[[site_id]] <- data.frame(
+      site_id = site_id,
+      status = "success",
+      n_observations = nrow(results),
+      n_WBGT = sum(!is.na(results$WBGT)),
+      error = NA_character_
+    )
+
+  }, error = function(e) {
+
+    message(
+      "Error processing ", site_id, ": ",
+      conditionMessage(e)
+    )
+
+    # Record failed processing
+    processing_log[[site_id]] <<- data.frame(
+      site_id = site_id,
+      status = "failed",
+      n_observations = NA_integer_,
+      n_WBGT = NA_integer_,
+      error = conditionMessage(e)
+    )
+  })
+}
+
+# ----------------------------------------------------------
+# Combine processing log
+# ----------------------------------------------------------
+
+processing_log <- dplyr::bind_rows(processing_log)
+
+# Save processing log
+readr::write_csv(
+  processing_log,
+  file.path(output_dir, "processing_log.csv")
+)
+
+print(processing_log)
+
+```
+
+
+## summarize WBGT across stations
+
+```{r}
+wbgt_files <- list.files(
+  output_dir,
+  pattern = "_WBGT\\.csv$",
+  full.names = TRUE
+)
+
+wbgt_summary <- purrr::map_dfr(
+  wbgt_files,
+  function(file) {
+
+    dat <- readr::read_csv(
+      file,
+      show_col_types = FALSE
+    )
+
+    valid_wbgt <- dat$WBGT[is.finite(dat$WBGT)]
+
+    # Reconstruct UTC timestamps
+    dates <- as.POSIXct(
+      paste(dat$year, dat$month, floor(dat$dday)),
+      format = "%Y %m %d",
+      tz = "UTC"
+    ) +
+      (dat$dday - floor(dat$dday)) * 86400
+
+    data.frame(
+      site_id = stringr::str_remove(
+        basename(file),
+        "_WBGT\\.csv$"
+      ),
+      first_date = if (length(dates) > 0) {
+        as.Date(min(dates, na.rm = TRUE))
+      } else {
+        as.Date(NA)
+      },
+      last_date = if (length(dates) > 0) {
+        as.Date(max(dates, na.rm = TRUE))
+      } else {
+        as.Date(NA)
+      },
+      n_observations = nrow(dat),
+      n_valid = length(valid_wbgt),
+      mean_WBGT = if (length(valid_wbgt) > 0) {
+        mean(valid_wbgt)
+      } else {
+        NA_real_
+      },
+      sd_WBGT = if (length(valid_wbgt) > 1) {
+        sd(valid_wbgt)
+      } else {
+        NA_real_
+      },
+      min_WBGT = if (length(valid_wbgt) > 0) {
+        min(valid_wbgt)
+      } else {
+        NA_real_
+      },
+      max_WBGT = if (length(valid_wbgt) > 0) {
+        max(valid_wbgt)
+      } else {
+        NA_real_
+      }
+    )
+  }
+)
+
+print(wbgt_summary)
+
+# Save summary
+readr::write_csv(
+  wbgt_summary,
+  file.path(output_dir, "WBGT_station_summary.csv")
+)
+```
+
+
+## inspect on station's WBGT time series
+
+```{r}
+# Select a station
+site_id <- "US-ASH"
+
+dat <- readr::read_csv(
+  file.path(output_dir, paste0(site_id, "_WBGT.csv")),
+  show_col_types = FALSE
+)
+
+# Reconstruct UTC timestamp
+dat$datetime_utc <- as.POSIXct(
+  paste(
+    dat$year,
+    dat$month,
+    floor(dat$dday)
+  ),
+  format = "%Y %m %d",
+  tz = "UTC"
+) +
+  (dat$dday - floor(dat$dday)) * 86400
+
+# Plot
+library(ggplot2)
+
+ggplot(dat, aes(x = datetime_utc, y = WBGT)) +
+  geom_line() +
+  labs(
+    title = paste("AmeriFlux WBGT:", site_id),
+    x = "Date (UTC)",
+    y = "WBGT (°C)"
+  ) +
+  theme_minimal()
+
+```
+
+## inspect all stations' time series
+
+```{r}
+# Find all station WBGT files
+wbgt_files <- list.files(
+  output_dir,
+  pattern = "_WBGT\\.csv$",
+  full.names = TRUE
+)
+
+# Read and prepare each station
+station_data <- map(
+  wbgt_files,
+  function(file) {
+
+    site_id <- str_remove(
+      basename(file),
+      "_WBGT\\.csv$"
+    )
+
+    dat <- read_csv(
+      file,
+      show_col_types = FALSE
+    )
+
+    # Reconstruct UTC timestamp
+    dat$datetime_utc <- as.POSIXct(
+      paste(
+        dat$year,
+        dat$month,
+        floor(dat$dday)
+      ),
+      format = "%Y %m %d",
+      tz = "UTC"
+    ) +
+      (dat$dday - floor(dat$dday)) * 86400
+
+    dat$site_id <- site_id
+
+    dat
+  }
+)
+
+# Combine all stations into one data frame
+all_station_data <- bind_rows(station_data)
+
+
+
+plot_station <- function(dat, site_id) {
+
+  ggplot(
+    filter(dat, site_id == !!site_id),
+    aes(x = datetime_utc, y = WBGT)
+  ) +
+    geom_line(linewidth = 0.3, na.rm = TRUE) +
+    labs(
+      title = site_id,
+      x = "Date (UTC)",
+      y = "WBGT (°C)"
+    ) +
+    theme_minimal() +
+    theme(
+      plot.title = element_text(
+        size = 11,
+        face = "bold"
+      ),
+      axis.title = element_text(size = 9),
+      axis.text = element_text(size = 8)
+    )
+}
+
+
+# Station names
+station_ids <- sort(unique(all_station_data$site_id))
+
+# Split stations into groups of four
+station_groups <- split(
+  station_ids,
+  ceiling(seq_along(station_ids) / 4)
+)
+
+# Display all groups automatically
+for (group in station_groups) {
+
+  plots <- lapply(
+    group,
+    function(site) {
+      plot_station(all_station_data, site)
+    }
+  )
+
+  gridExtra::grid.arrange(
+    grobs = plots,
+    ncol = 2,
+    nrow = 2
+  )
+}
+```
+
+## save plots for all stations
+
+```{r}
+# Open PDF graphics device
+pdf(
+  file.path(output_dir, "AmeriFlux_WBGT_all_stations.pdf"),
+  width = 12,
+  height = 9
+)
+
+# Display and save all groups
+for (group in station_groups) {
+
+  plots <- lapply(
+    group,
+    function(site) {
+      plot_station(all_station_data, site)
+    }
+  )
+
+  gridExtra::grid.arrange(
+    grobs = plots,
+    ncol = 2,
+    nrow = 2
+  )
+}
+
+# Close PDF and finish writing the file
+dev.off()
+```
+
+
+

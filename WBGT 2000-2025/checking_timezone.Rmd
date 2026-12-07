@@ -1,0 +1,25 @@
+---
+title: "checking_timezone"
+output: html_document
+date: "2026-09-16"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(ncdf4)
+
+# 0.1 degree resolution WBGT
+wbgt <- nc_open("wbgt/wbgt_2000_01.nc")
+ncatt_get(wbgt, "valid_time", "units")
+
+# regridded 0.01 degree resolution WBGT (from ERA5-Land and ERA5)
+regridded_wbgt <- nc_open("regrid_wbgt/wbgt_regridded/wbgt_2000_01_regridded.nc")
+ncatt_get(nc, "valid_time", "units")
+
+# CIMIS WBGT
+cimis_wbgt <- read.csv("CIMIS_WBGT/2000/station_103_2000.csv")
+```
+

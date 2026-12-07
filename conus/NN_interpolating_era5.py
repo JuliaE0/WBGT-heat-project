@@ -6,10 +6,6 @@ Edited for nearest-neighbor interpolation (Spangler-style)
 ERA5 variables -> subset -> nearest-neighbor interpolate to target grid defined by GeoTIFF
 -> export one NetCDF per variable.
 
-This is a minimal revision of the original IDW script: only the interpolation
-method has been changed from IDW to nearest-neighbor, matching the method
-described in Spangler et al. for ERA5 FDIR.
-
 Dependencies:
   pip install rasterio pyproj xarray netcdf4 numpy
 """
@@ -112,7 +108,7 @@ def subset_source(ds, varname, bounds_wgs84, buffer_deg):
 def nearest_interp_to_target(sub, varname, tgt_lons, tgt_lats):
     """
     Nearest-neighbor interpolation to the target lon/lat grid using xarray.
-    This matches the Spangler paper's stated interpolation method for ERA5 FDIR.
+    This matches the Spangler paper's stated interpolation method for ERA5 FDIR and SSRD.
     """
     da = sub[varname]
 

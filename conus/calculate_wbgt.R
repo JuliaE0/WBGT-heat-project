@@ -1,3 +1,4 @@
+
 # Calculate WBGT for 2000 to 2025
 
 
@@ -33,6 +34,8 @@ files <- list.files(
 
 
 for (file in files) {
+  
+  start_time <- Sys.time()
   
   file_name <- basename(file)
   out_name <- sub("wbgt_inputs_", "wbgt_", file_name)
@@ -77,18 +80,18 @@ for (file in files) {
   
   ############## WBGT calculation
   system.time({
-  for (t in 1:ntime) {
-    year_mat  <- matrix(year[t],  nlat, nlon)
-    month_mat <- matrix(month[t], nlat, nlon)
-    dday_mat  <- matrix(dday[t],  nlat, nlon)
-    
-    wbgt_out[t,,] <- v_wbgt(
-      year_mat, month_mat, dday_mat,
-      lat_mat, lon_mat,
-      solar[t,,], cza[t,,], fdir[t,,],
-      pres[t,,], Tair[t,,], relhum[t,,],
-      speed[t,,], zspeed, dT, urban[t,,]
-    )}
+    for (t in 1:ntime) {
+      year_mat  <- matrix(year[t],  nlat, nlon)
+      month_mat <- matrix(month[t], nlat, nlon)
+      dday_mat  <- matrix(dday[t],  nlat, nlon)
+      
+      wbgt_out[t,,] <- v_wbgt(
+        year_mat, month_mat, dday_mat,
+        lat_mat, lon_mat,
+        solar[t,,], cza[t,,], fdir[t,,],
+        pres[t,,], Tair[t,,], relhum[t,,],
+        speed[t,,], zspeed, dT, urban[t,,]
+      )}
   })
   
   ########## save output
@@ -107,12 +110,18 @@ for (file in files) {
     missval = -9999,
     longname = "Wet-bulb globe temperature",
     prec = "float")
-
+  
   # create NetCDF with wbgt variable
   wbgt_output <- nc_create(out_file, list(wbgt))
   ncvar_put(wbgt_output, "wbgt", wbgt_to_write)
   
   nc_close(inputs)
   nc_close(wbgt_output)
+  
+  # print total processing time for this monthly file
+  elapsed_time <- difftime(Sys.time(), start_time, units = "secs")
+  cat("Finished:", file_year, "-", file_month,
+      "| Time:", round(as.numeric(elapsed_time), 2), "seconds (",
+      round(as.numeric(elapsed_time) / 60, 2), "minutes)\n\n")
   
 }

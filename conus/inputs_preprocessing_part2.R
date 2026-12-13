@@ -1,3 +1,4 @@
+
 # Inputs preprocessing, part 2
 
 library(ncdf4)
@@ -18,13 +19,22 @@ dir.create("wbgt_inputs_complete", showWarnings = FALSE)
 
 ############ loop through files
 for (file in files) {
+  
+  output_file <- file.path("wbgt_inputs_complete", basename(file))
+  
+  # Skip if output file already exists
+  if (file.exists(output_file)) {
+    cat("Skipping existing file:", basename(output_file), "\n")
+    next
+  }
+  
   wbgt_inputs <- nc_open(file)  # open file
   
   file_name <- basename(file)
   file_year <- substr(file_name, 13, 16)
   file_month <- substr(file_name, 18, 19)
   cat("Processing:", file_year, "-", file_month, "\n")
-
+  
   ############ ----------- calculate cza -----------
   # get inputs for v_calc_cza_int
   lat <- ncvar_get(wbgt_inputs, "latitude")
@@ -132,7 +142,6 @@ for (file in files) {
     prec = "float")
   
   ############ ----------- save v_cza, v_fdir, and v_solarRet to input files -----------
-  output_file <- file.path("wbgt_inputs_complete", basename(file))
   file.copy(file, output_file, overwrite = TRUE)
   nc_out <- nc_open(output_file, write = TRUE)
   
